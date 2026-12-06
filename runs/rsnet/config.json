@@ -1,0 +1,9 @@
+{
+  "model": "rsnet",
+  "epochs": 100,
+  "lr": 0.002,
+  "bs": 8,
+  "best_val_mIoU": 0.6538106762534999,
+  "params": 4996571,
+  "train_time_s": 1226.0
+}

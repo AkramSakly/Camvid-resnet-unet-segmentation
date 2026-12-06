@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# dataset (download it separately, see README)
+data/
+
+# trained checkpoints (too big for GitHub)
+runs/*/best.pt
+*.pt
+
+# submission zip
+*.zip
+
+# old files from the first version of the report
+run_all.ps1
+report/CamVid_Segmentation_Comparison_Report.*
+report/build_report.py
+report/make_arch.py
+report/rsnet_architecture.png
+
+# old experiment, not used in the report
+runs/rsnet_200ep/

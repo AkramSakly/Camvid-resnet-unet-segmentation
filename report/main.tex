@@ -1,0 +1,740 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+\setlength{\parskip}{4pt}
+\setlist{itemsep=2pt}
+
+\definecolor{codebg}{RGB}{247,247,247}
+\lstset{language=Python, basicstyle=\ttfamily\footnotesize, backgroundcolor=\color{codebg},
+        keywordstyle=\color{blue!70!black}, commentstyle=\color{green!45!black}, stringstyle=\color{red!60!black},
+        frame=single, rulecolor=\color{gray!40}, breaklines=true, showstringspaces=false, columns=fullflexible}
+
+\begin{document}
+
+% ======================================================================= title page
+\begin{titlepage}
+    \centering
+    % logos: university on the left, lab on the right (files in figures/)
+    \noindent
+    \includegraphics[height=2cm]{logo_university.jpg}\hfill
+    \includegraphics[height=2cm]{logo_lab.png}
+
+    \vspace*{1.2cm}
+    {\large Machine Learning \& Deep Learning -- Final Project\par}
+    \vspace{1.5cm}
+    {\LARGE\bfseries Semantic Segmentation of Urban Road Scenes for Navigation with a ResNet--U-Net Encoder--Decoder\par}
+    \vspace{0.6cm}
+    {\large Pixel-wise labelling of the CamVid dataset and extraction of the drivable road\par}
+    \vspace{1.5cm}
+    \includegraphics[height=8cm]{qualitative.png}\par
+    \vspace{1.5cm}
+    {\large SAKLY Akram\par}
+    {\large GARBAA CHTIOUI Oussama\par}
+    \vspace{0.3cm}
+    Master VIBOT M2 -- University of Burgundy\par
+    Course instructor: J.~Rodriguez (UBE)\par
+    \vfill
+    December 2026
+\end{titlepage}
+
+\begin{abstract}
+A robot or an autonomous car that drives in a city has to know, for every pixel of its camera image, what it is
+looking at and where it is allowed to drive. This is the semantic segmentation problem. In this project we build a
+complete segmentation pipeline in PyTorch on the CamVid dataset (701 images, 11 classes). Our approach merges two
+well-known architectures: a \textbf{ResNet} encoder, which extracts features with residual blocks, and a
+\textbf{U-Net} decoder, which recovers the full resolution thanks to skip connections. We implement this idea in two
+ways: \textbf{RSNet}, a small ResNet--U-Net that we wrote from scratch (residual blocks with squeeze-and-excitation
+attention and a dilated context module, 5.0\,M parameters, random initialisation), and \textbf{ResNet34-UNet}, the
+standard U-Net with a ResNet-34 encoder pretrained on ImageNet (24.4\,M parameters). On the test set the pretrained
+version reaches 63.0\% mIoU and our version trained from scratch 52.6\% mIoU. For the navigation task (road vs.
+non-road) both versions give almost the same result, with a road IoU of about 91\% and a road F1-score of 95\%.
+Both run in real time (65--75 images per second) on a laptop GPU.
+
+\vspace{0.4cm}
+\noindent\textbf{Keywords:} semantic segmentation, CamVid, ResNet, U-Net, encoder--decoder, drivable road,
+autonomous navigation.
+\end{abstract}
+
+\newpage
+\tableofcontents
+\newpage
+
+% ======================================================================= 1
+\section{Introduction and problem statement}
+
+\subsection{Context}
+Mobile robots and autonomous vehicles need to understand the scene in front of them before they can plan a path.
+Object detection with bounding boxes says that \emph{there is} a car, but it does not give the exact shape of the
+free space. For navigation we need a dense map: every pixel must say if it belongs to the road, to a sidewalk, to a
+car, to a pedestrian, etc. This task is called \textbf{semantic segmentation}.
+
+\subsection{Problem definition}
+Given an RGB image $I \in \mathbb{R}^{H \times W \times 3}$, we want to learn a function
+\begin{equation}
+    f_\theta : \mathbb{R}^{H \times W \times 3} \longrightarrow \{0, \dots, C-1\}^{H \times W}
+\end{equation}
+that gives one class label to each pixel. In practice the network outputs a score map
+$S = f_\theta(I) \in \mathbb{R}^{C \times H \times W}$ and the predicted label of pixel $(i,j)$ is
+$\hat{y}_{ij} = \arg\max_c S_{c,i,j}$. In our case $C = 11$ classes and $H \times W = 360 \times 480$.
+
+For navigation we also build a \textbf{binary drivable-road map} from the 11-class prediction: a pixel is drivable
+if it is predicted as \emph{Road}, and non-drivable otherwise.
+
+\subsection{Why it is difficult}
+\begin{itemize}
+    \item \textbf{Few annotated images.} Labelling an image pixel by pixel takes a lot of time, so segmentation
+          datasets are small. CamVid has only 367 training images.
+    \item \textbf{Class imbalance.} Road, sky and buildings cover most of the pixels, while poles, signs and cyclists
+          are very small, even though they are important for safety.
+    \item \textbf{Two contradictory needs.} To recognise an object the network needs a large receptive field
+          (context), but to draw precise borders it needs high-resolution details.
+    \item \textbf{Real-time constraint.} The network must be fast enough to run on board, here on a laptop GPU
+          (NVIDIA RTX 3050 Ti, 4\,GB).
+\end{itemize}
+
+\subsection{Our approach}
+To deal with the third point we merge two architectures that each solve one half of the problem:
+\begin{itemize}
+    \item \textbf{ResNet} \cite{he2016} gives a deep encoder that is easy to train thanks to residual (shortcut)
+          connections, and that extracts semantic features with a large receptive field;
+    \item \textbf{U-Net} \cite{ronneberger2015} gives a decoder that upsamples the features step by step and
+          concatenates the encoder features of the same resolution (skip connections), so the fine details lost in
+          the encoder come back.
+\end{itemize}
+We implement this ResNet--U-Net idea in two versions (Section~\ref{sec:archi}): one written and trained entirely by
+us from scratch (RSNet), and one that uses an ImageNet-pretrained ResNet-34 encoder (ResNet34-UNet). Training both
+lets us see how far a small network can go with only CamVid images, and what pretraining brings.
+
+\subsection{Contributions}
+The work done in this project is:
+\begin{itemize}
+    \item the design and implementation in PyTorch of RSNet, a compact ResNet--U-Net with squeeze-and-excitation
+          attention and a dilated context module;
+    \item the set-up of a ResNet34-UNet with an ImageNet-pretrained encoder, trained in the same conditions;
+    \item a complete and reproducible pipeline (data augmentation, class weights, training, evaluation, figures)
+          started with one command;
+    \item the evaluation of both versions on the 11-class problem and on the drivable-road problem, with an
+          analysis of the results and of the errors.
+\end{itemize}
+
+% ======================================================================= 2
+\section{Related work}
+
+\paragraph{Fully convolutional networks.} Long \emph{et al.} \cite{long2015} showed that a classification CNN can be
+turned into a segmentation network by replacing the fully connected layers by convolutions, so that the network
+outputs a score map instead of one label. They also added skip connections from earlier layers to get finer
+borders. Most segmentation networks since then follow this idea.
+
+\paragraph{Encoder--decoder networks.} SegNet \cite{badrinarayanan2017} uses a VGG-16 encoder and a symmetric decoder
+that reuses the max-pooling indices of the encoder to upsample; it was designed for road scenes and is one of the
+reference methods on CamVid. U-Net \cite{ronneberger2015}, first proposed for biomedical images, concatenates the
+full encoder feature maps in the decoder. It works very well with little training data, which is also our case.
+
+\paragraph{Residual encoders.} ResNet \cite{he2016} introduced residual connections, which make very deep networks
+trainable. ResNets pretrained on ImageNet are now the most common encoders (``backbones'') for segmentation, and
+U-Net with a ResNet encoder is a standard baseline \cite{smp}.
+
+\paragraph{Context and attention.} DeepLab \cite{chen2017} uses dilated (atrous) convolutions in parallel (ASPP) to
+see the image at several scales without reducing the resolution. Squeeze-and-excitation \cite{hu2018} re-weights the
+channels of a feature map with a cheap attention mechanism.
+
+\paragraph{Real-time segmentation.} Networks such as ENet \cite{paszke2016} are designed to be small and fast for
+embedded platforms, at the cost of some accuracy.
+
+Our RSNet takes ideas from all these works: a residual encoder (ResNet), concatenation skip connections (U-Net), a
+dilated multi-branch context module (DeepLab), SE attention, and a small size for real-time use.
+
+% ======================================================================= 3
+\section{Dataset}
+
+We use \textbf{CamVid} (Cambridge-driving Labeled Video Database) \cite{brostow2009} in the 11-class version prepared
+by the SegNet authors \cite{badrinarayanan2017}. The images are frames of videos recorded from a car driving in
+Cambridge (UK), with a resolution of $480 \times 360$ pixels.
+
+\begin{table}[H]
+\centering
+\caption{CamVid splits.}
+\label{tab:splits}
+\begin{tabular}{lrl}
+\toprule
+Split & Images & Use \\
+\midrule
+Train      & 367 & learning the weights \\
+Validation & 101 & following the training, choosing the best checkpoint \\
+Test       & 233 & final evaluation only \\
+\midrule
+Total      & 701 & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The 11 classes are: Sky, Building, Pole, Road, Sidewalk, Tree, SignSymbol, Fence, Car, Pedestrian and Bicyclist.
+Pixels labelled \emph{void} (label 11) are not annotated and are ignored in the loss and in the metrics.
+Figure~\ref{fig:dataset} shows some training images with their annotation.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{dataset_examples.png}
+    \caption{Examples of CamVid training images (top) and their ground-truth label maps (bottom).}
+    \label{fig:dataset}
+\end{figure}
+
+The classes are very unbalanced (Figure~\ref{fig:balance}, left): Road, Building and Sky alone cover 75\% of the
+labelled pixels, while Pole, Pedestrian and Bicyclist together cover only 2\%. A network trained with a normal
+loss would almost ignore these small classes. To avoid this we use
+\textbf{median-frequency balancing} \cite{eigen2015}. For each class $c$:
+\begin{equation}
+    w_c = \frac{\mathrm{median}(f)}{f_c}, \qquad
+    f_c = \frac{\text{number of pixels of class } c}{\text{number of pixels of the images that contain } c}
+\end{equation}
+On the training set this gives large weights to rare classes (Bicyclist 8.9, Pedestrian 6.4, Pole 4.8,
+SignSymbol 3.9) and small weights to frequent ones (Road 0.15, Building 0.20, Sky 0.28), as shown in
+Figure~\ref{fig:balance} (right).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{class_balance.png}
+    \caption{Left: share of each class in the labelled pixels of the training set. Right: weight of each class in
+             the loss (median-frequency balancing).}
+    \label{fig:balance}
+\end{figure}
+
+% ======================================================================= 3
+\section{Pipeline}
+\label{sec:pipeline}
+
+Figure~\ref{fig:pipeline} shows the full pipeline of the project, and Table~\ref{tab:files} shows which file does
+what. The whole pipeline is started with one command, \texttt{python main.py}.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{pipeline.png}
+    \caption{Pipeline of the project, from the raw CamVid images to the final metrics and figures.}
+    \label{fig:pipeline}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Organisation of the code.}
+\label{tab:files}
+\begin{tabular}{ll}
+\toprule
+File & Content \\
+\midrule
+\texttt{common.py}   & paths, dataset loading, data augmentation, class weights, metrics \\
+\texttt{models.py}   & the two ResNet--U-Net models (RSNet and ResNet34-UNet) \\
+\texttt{train.py}    & training of one model, saves the best checkpoint in \texttt{runs/} \\
+\texttt{evaluate.py} & evaluation on validation and test sets, tables and figures in \texttt{results/} \\
+\texttt{main.py}     & runs the whole pipeline (training of both models + evaluation) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Pre-processing and data augmentation}
+All images are normalised with the ImageNet mean and standard deviation. Because we have only 367 training images,
+we use random data augmentation at every iteration (\texttt{CamVid.augment} in \texttt{common.py}):
+\begin{enumerate}
+    \item random scaling between 0.75 and 1.5 (bilinear for the image, \emph{nearest} for the label map so that the
+          labels stay integers);
+    \item random crop of $288 \times 384$ pixels (with padding if the image became too small, the padded label
+          pixels are set to void);
+    \item horizontal flip with probability 0.5;
+    \item colour jitter: random brightness, contrast and saturation in $[0.7, 1.3]$.
+\end{enumerate}
+At validation and test time the full $360 \times 480$ images are used. Both encoders divide the resolution by 16 or
+32, so the image is padded to $384 \times 480$ (reflection padding) and the output is cropped back to
+$360 \times 480$.
+
+\subsection{Training}
+For each model, \texttt{train.py} does the following:
+\begin{itemize}
+    \item \textbf{Loss:} cross-entropy with the median-frequency weights, void pixels ignored:
+    \begin{equation}
+        \mathcal{L} = - \frac{1}{\sum_{p} w_{y_p}} \sum_{p \,\in\, \text{non-void}} w_{y_p} \log \frac{e^{S_{y_p,p}}}{\sum_c e^{S_{c,p}}}
+    \end{equation}
+    \item \textbf{Optimiser:} AdamW \cite{loshchilov2019}, weight decay $10^{-4}$, batch size 8, 100 epochs;
+    \item \textbf{Learning rate:} linear warm-up for 200 iterations, then polynomial decay
+          $lr = lr_0\,(1 - it/it_{max})^{0.9}$. We use $lr_0 = 2\cdot10^{-3}$ for RSNet (random weights, it needs
+          bigger steps) and $lr_0 = 3\cdot10^{-4}$ for ResNet34-UNet (we only fine-tune the pretrained encoder and
+          do not want to destroy its features);
+    \item \textbf{Mixed precision} (float16) to save GPU memory and time;
+    \item \textbf{Model selection:} every 5 epochs we compute the mIoU on the validation set and we keep the
+          checkpoint with the best value.
+\end{itemize}
+
+Table~\ref{tab:hyper} summarises all the training settings.
+
+\begin{table}[H]
+\centering
+\caption{Training settings (identical for both models except the learning rate).}
+\label{tab:hyper}
+\begin{tabular}{ll}
+\toprule
+Setting & Value \\
+\midrule
+Epochs / batch size          & 100 / 8 (4\,500 iterations) \\
+Training input               & random crops of $288 \times 384$ \\
+Loss                         & weighted cross-entropy, void ignored \\
+Optimiser                    & AdamW, weight decay $10^{-4}$ \\
+Learning rate                & RSNet $2\cdot10^{-3}$, ResNet34-UNet $3\cdot10^{-4}$ \\
+Schedule                     & 200 iterations warm-up, then poly decay (power 0.9) \\
+Precision                    & mixed (float16) \\
+Validation                   & every 5 epochs, best mIoU checkpoint kept \\
+Random seed                  & 0 \\
+Hardware                     & NVIDIA RTX 3050 Ti laptop GPU (4\,GB) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The core of the training loop is short:
+\begin{lstlisting}
+for x, y in loader:
+    x, y = x.to(device), y.to(device)
+    with torch.autocast("cuda", dtype=torch.float16):
+        loss = criterion(model(x), y)        # weighted cross-entropy, void ignored
+    optimizer.zero_grad()
+    scaler.scale(loss).backward()
+    scaler.step(optimizer)
+    scaler.update()
+    scheduler.step()                         # warm-up + poly decay, per iteration
+\end{lstlisting}
+
+\subsection{Evaluation and metrics}
+\texttt{evaluate.py} loads the best checkpoint of each model, predicts the full validation and test images and
+accumulates one confusion matrix per set ($\text{cm}[\text{true}, \text{predicted}]$, void pixels removed). All the
+metrics are computed from this matrix:
+\begin{itemize}
+    \item \textbf{IoU} of a class: $\mathrm{IoU}_c = \dfrac{TP_c}{TP_c + FP_c + FN_c}$;
+    \item \textbf{mIoU}: mean of the 11 IoUs, the standard metric for segmentation;
+    \item \textbf{pixel accuracy}: proportion of well-classified pixels (dominated by the big classes);
+    \item \textbf{mean class accuracy}: mean over the classes of the recall of each class;
+    \item \textbf{road IoU, precision, recall and F1} on the binary road / non-road map, the most useful
+          metrics for navigation;
+    \item \textbf{speed} in images per second (FPS) for one $360 \times 480$ image in float16 (median of 5
+          measurements), and the number of parameters.
+\end{itemize}
+
+% ======================================================================= 4
+\section{Architectures}
+\label{sec:archi}
+
+Both models follow the same ResNet--U-Net scheme: an encoder built from residual blocks reduces the resolution
+and increases the number of channels, then a decoder upsamples the features and concatenates the encoder feature map
+of the same resolution at each step. The difference is in the size of the network, in the extra modules, and in the
+initialisation of the encoder.
+
+\subsection{Model 1: RSNet (our ResNet--U-Net, from scratch)}
+
+RSNet (\emph{Residual Squeeze-and-excitation Network}) is written entirely by us in \texttt{models.py}. Its weights
+are initialised randomly (Kaiming initialisation) and it only learns from the CamVid training images. Its
+architecture is shown in Figure~\ref{fig:rsnet} and its building blocks in Figure~\ref{fig:blocks}.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{arch_rsnet.png}
+    \caption{Architecture of RSNet. Left: ResNet-style encoder. Bottom: context module. Right: U-Net-style decoder.
+             Dashed arrows: skip connections. ``1/4'' means one quarter of the input resolution.}
+    \label{fig:rsnet}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{blocks.png}
+    \caption{Building blocks of RSNet. (a) Residual block with squeeze-and-excitation. (b) Context module with
+             dilated convolutions at the bottom of the network.}
+    \label{fig:blocks}
+\end{figure}
+
+\paragraph{Encoder (ResNet part).} A stem of two $3\times3$ convolutions (the first one with stride 2) is followed
+by three stages of residual blocks with 64, 128 and 256 channels. The first block of each stage has stride 2, so
+the deepest features are at 1/16 of the input resolution. Each \textbf{ResSE block} (Figure~\ref{fig:blocks}a)
+computes
+\begin{equation}
+    y = \mathrm{ReLU}\big(\,\mathrm{SE}(\mathrm{BN}(\mathrm{Conv}(\mathrm{ReLU}(\mathrm{BN}(\mathrm{Conv}(x)))))) + \mathrm{shortcut}(x)\,\big)
+\end{equation}
+where the shortcut is the identity, or a $1\times1$ convolution when the size or the number of channels changes.
+The shortcut lets the gradient flow directly through the network, which makes training from scratch easier
+\cite{he2016}.
+
+\paragraph{Squeeze-and-Excitation attention.} At the end of each residual block, the SE module \cite{hu2018} computes
+one weight between 0 and 1 for each channel: global average pooling, a $1\times1$ convolution that reduces the
+channels by 8, ReLU, a $1\times1$ convolution back to the original number of channels, and a sigmoid. The feature
+map is then multiplied by these weights. The network can in this way give more importance to the useful channels
+for the current image, for a very small cost.
+
+\paragraph{Context module (bottleneck).} At 1/16 resolution, five parallel branches look at the image at different
+scales (Figure~\ref{fig:blocks}b): a $1\times1$ convolution, three $3\times3$ convolutions with dilation 2, 4 and 8,
+and a global average pooling branch. The outputs (64 channels each) are concatenated and fused by a $1\times1$
+convolution to 128 channels, followed by dropout ($p = 0.1$). The idea is the same as the ASPP module of DeepLab
+\cite{chen2017}: a large receptive field without losing resolution. This context helps for example to separate the
+road from a sidewalk that has the same texture.
+
+\paragraph{Decoder (U-Net part).} Three \texttt{Up} blocks bring the features back to 1/8, 1/4 and 1/2 of the
+resolution. Each block does a bilinear upsampling, concatenates the encoder features of the same size (skip
+connection) and applies two $3\times3$ Conv--BN--ReLU. Finally a dropout and a $1\times1$ convolution give the
+11 class scores, which are upsampled $\times 2$ to the input size.
+
+Table~\ref{tab:rsnet} gives the detail of each part, for an input of $384 \times 480$.
+
+\begin{table}[H]
+\centering
+\caption{RSNet layer by layer (input $3 \times 384 \times 480$).}
+\label{tab:rsnet}
+\begin{tabular}{llrr}
+\toprule
+Part & Layers & Output size & Parameters \\
+\midrule
+Stem     & 2 $\times$ Conv3$\times$3-BN-ReLU (stride 2)     & $32 \times 192 \times 240$ & 10\,k \\
+Enc1     & 2 ResSE blocks (stride 2)                        & $64 \times 96 \times 120$  & 134\,k \\
+Enc2     & 2 ResSE blocks (stride 2)                        & $128 \times 48 \times 60$  & 534\,k \\
+Enc3     & 3 ResSE blocks (stride 2)                        & $256 \times 24 \times 30$  & 3\,330\,k \\
+Context  & 4 dilated branches + pooling, 1$\times$1 fusion  & $128 \times 24 \times 30$  & 517\,k \\
+Up2      & upsample + concat Enc2 + 2 conv                  & $96 \times 48 \times 60$   & 305\,k \\
+Up1      & upsample + concat Enc1 + 2 conv                  & $64 \times 96 \times 120$  & 129\,k \\
+Up0      & upsample + concat Stem + 2 conv                  & $32 \times 192 \times 240$ & 37\,k \\
+Head     & Conv1$\times$1 + upsample $\times$2              & $11 \times 384 \times 480$ & 0.4\,k \\
+\midrule
+Total    &                                                  &                            & \textbf{5.00\,M} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The ResSE block in PyTorch:
+\begin{lstlisting}
+class ResBlock(nn.Module):
+    def __init__(self, c_in, c_out, stride=1):
+        super().__init__()
+        self.c1 = nn.Conv2d(c_in, c_out, 3, stride, 1, bias=False)
+        self.b1 = nn.BatchNorm2d(c_out)
+        self.c2 = nn.Conv2d(c_out, c_out, 3, 1, 1, bias=False)
+        self.b2 = nn.BatchNorm2d(c_out)
+        self.se = SE(c_out)
+        if stride == 1 and c_in == c_out:
+            self.short = nn.Identity()
+        else:   # 1x1 conv so that the shortcut has the same shape as the output
+            self.short = nn.Sequential(nn.Conv2d(c_in, c_out, 1, stride, bias=False),
+                                       nn.BatchNorm2d(c_out))
+
+    def forward(self, x):
+        y = F.relu(self.b1(self.c1(x)), inplace=True)
+        y = self.se(self.b2(self.c2(y)))
+        return F.relu(y + self.short(x), inplace=True)
+\end{lstlisting}
+
+\subsection{Model 2: ResNet34-UNet (pretrained encoder)}
+
+The second model is the classical U-Net with a \textbf{ResNet-34} encoder pretrained on ImageNet (1.2 million
+images), from the \texttt{segmentation\_models\_pytorch} library \cite{smp}. Here the ResNet and U-Net parts are
+bigger, and the encoder already knows general visual features (edges, textures, object parts) before seeing CamVid.
+Its architecture is shown in Figure~\ref{fig:unet}.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{arch_unet_r34.png}
+    \caption{Architecture of ResNet34-UNet. Left and bottom: ResNet-34 encoder (ImageNet weights). Right: U-Net
+             decoder. Dashed arrows: skip connections.}
+    \label{fig:unet}
+\end{figure}
+
+\paragraph{Encoder (ResNet-34).} A $7\times7$ convolution with stride 2 (64 channels, 1/2), a max-pooling, then four
+stages of \emph{BasicBlocks} (two $3\times3$ convolutions + shortcut): 3 blocks at 64 channels (1/4), 4 blocks at
+128 channels (1/8), 6 blocks at 256 channels (1/16) and 3 blocks at 512 channels (1/32). There is no extra attention
+or context module: the depth of the network (34 layers) gives the large receptive field.
+
+\paragraph{Decoder (U-Net).} Five decoder blocks with 256, 128, 64, 32 and 16 channels. Each block upsamples by 2
+(nearest neighbour), concatenates the encoder feature map of the same resolution (for the first four blocks) and
+applies two $3\times3$ Conv--BN--ReLU. A last $3\times3$ convolution gives the 11 class scores at full resolution.
+
+\begin{table}[H]
+\centering
+\caption{ResNet34-UNet layer by layer (input $3 \times 384 \times 480$).}
+\label{tab:unet}
+\begin{tabular}{llrr}
+\toprule
+Part & Layers & Output size & Parameters \\
+\midrule
+Encoder  & Conv7$\times$7 s2 + BN + ReLU                 & $64 \times 192 \times 240$ & \\
+         & MaxPool + layer1 (3 BasicBlocks)              & $64 \times 96 \times 120$  & \\
+         & layer2 (4 BasicBlocks)                        & $128 \times 48 \times 60$  & \\
+         & layer3 (6 BasicBlocks)                        & $256 \times 24 \times 30$  & \\
+         & layer4 (3 BasicBlocks)                        & $512 \times 12 \times 15$  & 21.28\,M \\
+\midrule
+Decoder  & 5 blocks: up $\times$2 + concat + 2 conv      & $16 \times 384 \times 480$ & 3.15\,M \\
+Head     & Conv3$\times$3                                & $11 \times 384 \times 480$ & 1.6\,k \\
+\midrule
+Total    &                                               &                            & \textbf{24.44\,M} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Summary of the two versions}
+
+\begin{table}[H]
+\centering
+\caption{The two versions of our ResNet--U-Net approach.}
+\label{tab:summary}
+\begin{tabular}{lll}
+\toprule
+ & RSNet & ResNet34-UNet \\
+\midrule
+Encoder              & 7 ResSE blocks, down to 1/16 & ResNet-34 (16 BasicBlocks), down to 1/32 \\
+Extra modules        & SE attention, context module & -- \\
+Decoder              & 3 up blocks (bilinear)       & 5 up blocks (nearest) \\
+Initialisation       & random (Kaiming)             & encoder pretrained on ImageNet \\
+Parameters           & 5.0\,M (20\,MB)              & 24.4\,M (98\,MB) \\
+Learning rate        & $2\cdot10^{-3}$              & $3\cdot10^{-4}$ \\
+Training time (100 ep.) & 20 min                    & 33 min \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ======================================================================= 5
+\section{Experiments and results}
+
+All the experiments were done on a laptop with an NVIDIA RTX 3050 Ti (4\,GB), PyTorch 2.11 and CUDA 12.8. Both models
+use exactly the same data, augmentation, loss, number of epochs and evaluation; only the learning rate is different.
+
+\subsection{Training curves}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{training_curves.png}
+    \caption{Training loss (left) and validation mIoU every 5 epochs (right).}
+    \label{fig:curves}
+\end{figure}
+
+The pretrained model starts much higher: 51\% validation mIoU after 5 epochs, against 38\% for RSNet. It reaches its
+best value (72.2\%) at epoch 80 and then stays stable. RSNet learns more slowly because it starts from random
+weights: 58\% at epoch 50, 65\% at epoch 100, and its curve is still going up at the end. With more epochs it would
+probably still improve. We do not see a drop of the validation mIoU at the end, so there is no strong overfitting.
+
+\subsection{Validation and test results}
+
+\begin{table}[H]
+\centering
+\caption{Results of the best checkpoint on the validation and test sets (\%).}
+\label{tab:valtest}
+\begin{tabular}{llccccc}
+\toprule
+Model & Split & mIoU & Pixel acc. & Mean class acc. & Road IoU & Road F1 \\
+\midrule
+RSNet         & Validation & 65.4 & 90.7 & 86.0 & 95.9 & 97.9 \\
+              & Test       & 52.6 & 82.5 & 77.1 & 90.9 & 95.2 \\
+\midrule
+ResNet34-UNet & Validation & 72.2 & 92.8 & 88.1 & 94.6 & 97.2 \\
+              & Test       & 63.0 & 88.5 & 80.4 & 90.5 & 95.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The scores are lower on the test set than on the validation set for both models ($-12.8$ points of mIoU for RSNet,
+$-9.2$ for ResNet34-UNet). The CamVid test sequences were recorded at other moments, with other light conditions,
+so they are harder. The checkpoint was also selected on the validation set, which makes the validation score a bit
+optimistic. The drop is smaller for the pretrained model: ImageNet features generalise better to new scenes.
+
+\begin{table}[H]
+\centering
+\caption{11-class segmentation on the test set (233 images).}
+\label{tab:test}
+\begin{tabular}{lcccccc}
+\toprule
+Model & Pretrained & Params (M) & mIoU & Pixel acc. & Mean class acc. & FPS \\
+\midrule
+RSNet         & no       & 5.00  & 52.6 & 82.5 & 77.1 & 73 \\
+ResNet34-UNet & ImageNet & 24.44 & 63.0 & 88.5 & 80.4 & 65 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Both models run in real time. The FPS changes between runs (roughly 60 to 90 FPS) because the laptop GPU changes its
+clock speed, so the speed difference between the two models is not significant. RSNet is not much faster even if it is
+five times smaller, probably because its decoder keeps wide feature maps at high resolution and because at this
+image size the GPU is not fully used.
+
+\subsection{Drivable road}
+
+\begin{table}[H]
+\centering
+\caption{Road vs. non-road on the test set (\%), computed from the 11-class prediction.}
+\label{tab:road}
+\begin{tabular}{lccccc}
+\toprule
+Model & Road IoU & Non-road IoU & Road precision & Road recall & Road F1 \\
+\midrule
+RSNet         & 90.9 & 96.6 & 97.0 & 93.5 & 95.2 \\
+ResNet34-UNet & 90.5 & 96.4 & 95.4 & 94.7 & 95.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For the navigation task both versions are equivalent: about 91\% road IoU and 95\% road F1. RSNet has a higher
+precision (97.0\%) and a lower recall (93.5\%): it labels a bit less road, but when it says ``road'' it is more often
+right. For a robot this is the safer error, because driving on an obstacle labelled as road is worse than missing
+a small piece of free road. Figure~\ref{fig:drivable} shows the drivable map given by RSNet.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{drivable_rsnet.png}
+    \caption{Drivable map of RSNet on test images: green = road, red = non-drivable (sky is not coloured).}
+    \label{fig:drivable}
+\end{figure}
+
+\subsection{Per-class results}
+
+\begin{table}[H]
+\centering
+\caption{Per-class IoU on the test set (\%).}
+\label{tab:perclass}
+\setlength{\tabcolsep}{3.5pt}
+\small
+\begin{tabular}{lccccccccccc}
+\toprule
+Model & Sky & Build. & Pole & Road & Sidew. & Tree & Sign & Fence & Car & Ped. & Bicyc. \\
+\midrule
+RSNet         & 88.9 & 61.4 & 19.4 & 90.9 & 73.8 & 65.7 & 19.3 & 19.2 & 71.8 & 31.6 & 36.3 \\
+ResNet34-UNet & 89.6 & 78.6 & 29.3 & 90.5 & 71.8 & 73.3 & 39.2 & 33.7 & 86.6 & 48.3 & 52.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.7\textwidth]{per_class_iou.png}
+    \caption{Per-class IoU on the test set.}
+    \label{fig:perclass}
+\end{figure}
+
+On large and homogeneous regions (Sky, Road, Sidewalk) the two versions are at the same level, and RSNet is even a
+bit better on Sidewalk. These classes can be recognised from colour, texture and position in the image, which can
+be learned from a few hundred images; the context module and the skip connections of RSNet are enough for them.
+The difference is on the \emph{object} classes: Building, SignSymbol, Car, Pedestrian and Bicyclist (between
++15 and +20 IoU points for the pretrained version). To recognise these classes the network needs features of
+object shapes and parts, which the ResNet-34 encoder already learned on ImageNet, while RSNet only saw a few
+hundred examples of each object. Thin classes (Pole, Fence, SignSymbol) are the hardest for both models.
+
+\subsection{Qualitative results}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.88\textwidth]{qualitative.png}
+    \caption{Test images, ground truth and predictions (CamVid colours: purple = road, blue = sidewalk,
+             dark red = building, grey = sky, olive = tree, dark purple = car).}
+    \label{fig:qualitative}
+\end{figure}
+
+The predictions agree with the numbers. Both models give a clean road that stops at the cars and at the border of
+the sidewalk. RSNet is more noisy on buildings and trees, and thin objects like poles and sign posts are often cut
+or missing.
+
+\subsection{Error analysis}
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}{0.49\textwidth}
+        \includegraphics[width=\textwidth]{confusion_rsnet.png}
+        \caption{RSNet}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.49\textwidth}
+        \includegraphics[width=\textwidth]{confusion_unet_r34.png}
+        \caption{ResNet34-UNet}
+    \end{subfigure}
+    \caption{Confusion matrices on the test set (\% of each true class).}
+    \label{fig:confusion}
+\end{figure}
+
+The main errors are the same for both models: Bicyclist predicted as Pedestrian (about 18\% of the bicyclist pixels),
+Fence predicted as Building (17\% for RSNet, 23\% for ResNet34-UNet) and SignSymbol predicted as Building. These
+classes are close: a cyclist is a person on a bike, and fences and signs are often seen in front of a building
+facade. So these errors come more from the difficulty of the dataset than from one particular architecture.
+
+% ======================================================================= 6
+\section{Discussion}
+
+\paragraph{What the ResNet--U-Net merge brings.} In both versions the residual encoder gives the semantic
+information and the U-Net skip connections give sharp borders. This is visible on the road: both versions give a
+road IoU of about 91\% with clean borders, which is what is needed for navigation.
+
+\paragraph{Effect of pretraining and size.} The 10-point mIoU gap between the two versions comes mainly from the
+ImageNet pretraining of the encoder: the pretrained version is already at 51\% validation mIoU after 5 epochs, its
+advantage is concentrated on the object classes, and it loses less from validation to test. The deeper and bigger
+encoder (21\,M parameters against about 4\,M) also helps, but without pretraining such a big network would probably
+overfit on 367 images. Finally, with the same 100 epochs, RSNet had not finished converging.
+
+\paragraph{Which version to use.} If the robot only needs the drivable road and has little memory, RSNet is enough
+(95.2\% road F1 with 5\,M parameters, 20\,MB). For a full understanding of the scene (cars, pedestrians, cyclists,
+signs), the pretrained ResNet34-UNet is clearly better.
+
+\paragraph{Limitations.}
+\begin{itemize}
+    \item One training run per model (one random seed), so small differences (for example on the road) are not
+          significant.
+    \item The CamVid test set comes from one city only, with few images.
+    \item The road map is derived from the 11-class output and not trained directly as a binary problem.
+\end{itemize}
+
+% ======================================================================= 7
+\section{Conclusion}
+
+In this project we built a complete semantic segmentation pipeline for urban road scenes on CamVid, from the data
+loading and augmentation to the training, the evaluation and the drivable-road map. Our approach merges a ResNet
+encoder with a U-Net decoder, and we implemented it in two versions: RSNet, written and trained from scratch with
+squeeze-and-excitation attention and a dilated context module, and ResNet34-UNet with an ImageNet-pretrained encoder.
+The pretrained version gives the best 11-class segmentation (63.0\% test mIoU against 52.6\%), mainly thanks to the
+pretrained features which matter for objects. For the drivable road, which is the most important output for
+navigation, both versions reach about 91\% IoU and 95\% F1 in real time.
+
+As future work we would like to train RSNet longer (its validation curve was still going up), pretrain it on a
+bigger driving dataset such as Cityscapes, repeat the experiments with several seeds, and train a dedicated
+road / non-road head.
+
+% ======================================================================= references
+\begin{thebibliography}{9}
+\bibitem{brostow2009} G.~J. Brostow, J.~Fauqueur, R.~Cipolla. Semantic object classes in video: a high-definition
+    ground truth database. \emph{Pattern Recognition Letters}, 2009.
+\bibitem{badrinarayanan2017} V.~Badrinarayanan, A.~Kendall, R.~Cipolla. SegNet: a deep convolutional
+    encoder-decoder architecture for image segmentation. \emph{IEEE TPAMI}, 2017.
+\bibitem{ronneberger2015} O.~Ronneberger, P.~Fischer, T.~Brox. U-Net: convolutional networks for biomedical image
+    segmentation. \emph{MICCAI}, 2015.
+\bibitem{he2016} K.~He, X.~Zhang, S.~Ren, J.~Sun. Deep residual learning for image recognition. \emph{CVPR}, 2016.
+\bibitem{hu2018} J.~Hu, L.~Shen, G.~Sun. Squeeze-and-excitation networks. \emph{CVPR}, 2018.
+\bibitem{chen2017} L.-C. Chen, G.~Papandreou, F.~Schroff, H.~Adam. Rethinking atrous convolution for semantic image
+    segmentation. arXiv:1706.05587, 2017.
+\bibitem{eigen2015} D.~Eigen, R.~Fergus. Predicting depth, surface normals and semantic labels with a common
+    multi-scale convolutional architecture. \emph{ICCV}, 2015.
+\bibitem{loshchilov2019} I.~Loshchilov, F.~Hutter. Decoupled weight decay regularization. \emph{ICLR}, 2019.
+\bibitem{smp} P.~Iakubovskii. Segmentation Models PyTorch. GitHub repository, 2019.
+\bibitem{long2015} J.~Long, E.~Shelhamer, T.~Darrell. Fully convolutional networks for semantic segmentation.
+    \emph{CVPR}, 2015.
+\bibitem{paszke2016} A.~Paszke, A.~Chaurasia, S.~Kim, E.~Culurciello. ENet: a deep neural network architecture for
+    real-time semantic segmentation. arXiv:1606.02147, 2016.
+\end{thebibliography}
+
+% ======================================================================= appendix
+\section*{Appendix: how to run the code}
+\begin{enumerate}
+    \item Install the libraries: \texttt{pip install -r requirements.txt} (PyTorch with CUDA from pytorch.org).
+    \item Put CamVid (SegNet version) in \texttt{data/CamVid} (folders \texttt{train}, \texttt{trainannot},
+          \texttt{val}, \texttt{valannot}, \texttt{test}, \texttt{testannot}).
+    \item Run \texttt{python main.py} to train both models and evaluate them (about one hour on an RTX 3050 Ti),
+          or \texttt{python main.py -{}-skip-training} to only evaluate the saved checkpoints.
+\end{enumerate}
+The checkpoints are saved in \texttt{runs/<model>/best.pt} and the tables and figures in \texttt{results/}.
+
+\end{document}

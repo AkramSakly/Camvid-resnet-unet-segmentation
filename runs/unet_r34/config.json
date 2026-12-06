@@ -1,0 +1,9 @@
+{
+  "model": "unet_r34",
+  "epochs": 100,
+  "lr": 0.0003,
+  "bs": 8,
+  "best_val_mIoU": 0.7220209196218078,
+  "params": 24437819,
+  "train_time_s": 1980.7
+}

@@ -1,0 +1,7 @@
+# install PyTorch with CUDA first, see https://pytorch.org
+torch
+torchvision
+segmentation-models-pytorch
+opencv-python
+numpy
+matplotlib
